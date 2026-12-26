@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "deshcmd-pdf"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "deshcmd-viewer-host",
  "deshcmd-viewer-sdk",

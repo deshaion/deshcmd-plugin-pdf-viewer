@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "id": "dev.deshhub.deshcmd.pdf",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "abi_major": 1,
   "libraries": {
     "x86_64-unknown-linux-gnu": "libdeshcmd_pdf.so",

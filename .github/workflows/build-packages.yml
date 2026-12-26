@@ -1,0 +1,159 @@
+name: Build plugin packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Git tag for the draft release
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pdf-plugin-release-${{ inputs.tag }}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  prepare:
+    name: Check draft release
+    runs-on: ubuntu-24.04
+    permissions:
+      # GitHub only lists draft releases for callers with push access.
+      contents: write
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Check release status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "Expected a version tag, such as v0.1.0." >&2
+            exit 1
+          fi
+          draft=$(gh release view --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' -- "$RELEASE_TAG")
+          [[ "$draft" == true ]] || { echo "Release must be a draft." >&2; exit 1; }
+
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Record release commit
+        id: source
+        shell: bash
+        run: |
+          version=$(jq -er '.version' plugin.json)
+          [[ "${RELEASE_TAG#v}" == "$version" ]] || { echo "Release tag must match plugin.json version $version." >&2; exit 1; }
+          commit=$(git rev-parse HEAD)
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TARGET_DIR: target
+      # Keep the Windows packages independent of the Visual C++ Redistributable.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update --target $env:TARGET
+
+      - name: Build release library
+        run: cargo +stable build --locked --release --lib --target $env:TARGET
+
+      - name: Test native viewer
+        run: cargo +stable test --locked --release --target $env:TARGET
+
+      - name: Build installable ZIP
+        id: archive
+        run: |
+          $manifest = Get-Content -Raw plugin.json | ConvertFrom-Json -AsHashtable
+          $library = $manifest.libraries[$env:TARGET]
+          if (-not $library) {
+            throw "No library in plugin.json for $env:TARGET"
+          }
+          $package = New-Item -ItemType Directory -Path "target/package/$($manifest.id)"
+          Copy-Item -LiteralPath 'plugin.json', "target/$env:TARGET/release/$library" -Destination $package.FullName
+          $archive = "target/$($manifest.id)-$($manifest.version)-$env:TARGET.zip"
+          Compress-Archive -LiteralPath $package.FullName -DestinationPath $archive
+          "path=$archive" >> $env:GITHUB_OUTPUT
+
+      - name: Upload installable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.archive.outputs.path }}
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: Attach packages and publish release
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*.zip'
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft=$(gh release view --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' -- "$RELEASE_TAG")
+          [[ "$draft" == true ]] || { echo "Release must still be a draft." >&2; exit 1; }
+          paths=$(jq -er '. as $plugin | .libraries | keys[] | "dist/\($plugin.id)-\($plugin.version)-\(.).zip"' plugin.json)
+          mapfile -t assets <<< "$paths"
+          for asset in "${assets[@]}"; do
+            [[ -s "$asset" ]] || { echo "Missing or empty package: $asset" >&2; exit 1; }
+          done
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" "${assets[@]}"
+
+      - name: Publish complete release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false -- "$RELEASE_TAG"
